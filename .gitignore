@@ -49,11 +49,13 @@ inspect_evals/
 /logs/
 !/docs/
 /docs/*
+!/docs/iclr-state-gate.md
 !/docs/skillbench-setup.md
 !/docs/algorithms/
 !/tests/
 /tests/*
 !/tests/test_skillbench_setup.py
+!/tests/test_iclr_state_gate.py
 !/tests/gepa/
 
 # Root-level artifacts

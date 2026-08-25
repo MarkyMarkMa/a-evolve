@@ -32,6 +32,9 @@ dependencies = [
     "pyyaml>=6.0",
 ]
 
+[project.scripts]
+iclr-state-gate = "agent_evolve.tools.iclr_state_gate:main"
+
 [project.urls]
 Homepage = "https://github.com/A-EVO-Lab/a-evolve"
 Repository = "https://github.com/A-EVO-Lab/a-evolve"
