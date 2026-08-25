@@ -6,6 +6,7 @@ import inspect
 from typing import Any
 
 from .base import LLMMessage, LLMProvider, LLMResponse
+from ._client_config import transport_timeout_seconds
 
 
 def _accepts_keyword_argument(callable_obj: Any, argument: str) -> bool:
@@ -27,14 +28,25 @@ def _accepts_keyword_argument(callable_obj: Any, argument: str) -> bool:
 class AnthropicProvider(LLMProvider):
     """LLM provider using the Anthropic API (Claude models)."""
 
-    def __init__(self, model: str = "claude-sonnet-4-20250514", api_key: str | None = None):
+    def __init__(
+        self,
+        model: str = "claude-sonnet-4-20250514",
+        api_key: str | None = None,
+        timeout_seconds: float | None = None,
+    ):
         try:
             import anthropic
         except ImportError:
             raise ImportError("pip install anthropic  (or: pip install agent-evolve[anthropic])")
 
         self.model = model
-        self.client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+        client_kwargs = {"max_retries": 0}
+        timeout = transport_timeout_seconds(timeout_seconds)
+        if timeout:
+            client_kwargs["timeout"] = timeout
+        if api_key:
+            client_kwargs["api_key"] = api_key
+        self.client = anthropic.Anthropic(**client_kwargs)
 
     def complete(
         self,
@@ -62,8 +74,16 @@ class AnthropicProvider(LLMProvider):
             params["system"] = system
 
         response = self.client.messages.create(**params)
+        content_parts = []
+        for block in response.content:
+            if isinstance(block, str):
+                content_parts.append(block)
+            elif isinstance(block, dict) and "text" in block:
+                content_parts.append(block["text"])
+            elif hasattr(block, "text"):
+                content_parts.append(block.text)
         return LLMResponse(
-            content=response.content[0].text if response.content else "",
+            content="\n".join(content_parts),
             usage={
                 "input_tokens": response.usage.input_tokens,
                 "output_tokens": response.usage.output_tokens,
