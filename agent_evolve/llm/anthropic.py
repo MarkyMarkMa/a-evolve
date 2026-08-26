@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable
 from typing import Any
 
 from .base import LLMMessage, LLMProvider, LLMResponse
+
+
+class AnthropicResponseParseError(ValueError):
+    """Raised when an Anthropic response has no solver-visible text blocks."""
+
+
+ResponseAuditHook = Callable[[dict[str, Any]], None]
 
 
 def _accepts_keyword_argument(callable_obj: Any, argument: str) -> bool:
@@ -24,10 +32,69 @@ def _accepts_keyword_argument(callable_obj: Any, argument: str) -> bool:
     )
 
 
+def _block_type(block: Any) -> str:
+    block_type = getattr(block, "type", None)
+    if isinstance(block_type, str) and block_type:
+        return block_type
+    return type(block).__name__
+
+
+def _usage_metadata(usage: Any) -> dict[str, Any]:
+    model_dump = getattr(usage, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump(exclude_none=True)
+        if isinstance(dumped, dict):
+            return dumped
+
+    dict_method = getattr(usage, "dict", None)
+    if callable(dict_method):
+        dumped = dict_method(exclude_none=True)
+        if isinstance(dumped, dict):
+            return dumped
+
+    metadata = {}
+    for field in (
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ):
+        value = getattr(usage, field, None)
+        if value is not None:
+            metadata[field] = value
+    return metadata
+
+
+def _response_audit_metadata(response: Any) -> dict[str, Any]:
+    content = getattr(response, "content", None) or []
+    return {
+        "model": getattr(response, "model", None),
+        "usage": _usage_metadata(getattr(response, "usage", None)),
+        "stop_reason": getattr(response, "stop_reason", None),
+        "block_types": [_block_type(block) for block in content],
+    }
+
+
+def _extract_text(response: Any) -> str:
+    text_parts = [block.text for block in response.content if _block_type(block) == "text"]
+    if not text_parts:
+        block_types = [_block_type(block) for block in response.content]
+        raise AnthropicResponseParseError(
+            "Anthropic response contained no text blocks "
+            f"(block_types={block_types!r}, stop_reason={response.stop_reason!r})"
+        )
+    return "\n".join(text_parts)
+
+
 class AnthropicProvider(LLMProvider):
     """LLM provider using the Anthropic API (Claude models)."""
 
-    def __init__(self, model: str = "claude-sonnet-4-20250514", api_key: str | None = None):
+    def __init__(
+        self,
+        model: str = "claude-sonnet-4-20250514",
+        api_key: str | None = None,
+        response_audit_hook: ResponseAuditHook | None = None,
+    ):
         try:
             import anthropic
         except ImportError:
@@ -35,6 +102,14 @@ class AnthropicProvider(LLMProvider):
 
         self.model = model
         self.client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+        self.response_audit_hook = response_audit_hook
+        self.last_response_audit: dict[str, Any] | None = None
+
+    def _audit_response(self, response: Any) -> None:
+        metadata = _response_audit_metadata(response)
+        self.last_response_audit = metadata
+        if self.response_audit_hook is not None:
+            self.response_audit_hook(metadata)
 
     def complete(
         self,
@@ -62,8 +137,9 @@ class AnthropicProvider(LLMProvider):
             params["system"] = system
 
         response = self.client.messages.create(**params)
+        self._audit_response(response)
         return LLMResponse(
-            content=response.content[0].text if response.content else "",
+            content=_extract_text(response),
             usage={
                 "input_tokens": response.usage.input_tokens,
                 "output_tokens": response.usage.output_tokens,
@@ -96,9 +172,9 @@ class AnthropicProvider(LLMProvider):
             params["system"] = system
 
         response = self.client.messages.create(**params)
-        text_parts = [b.text for b in response.content if hasattr(b, "text")]
+        self._audit_response(response)
         return LLMResponse(
-            content="\n".join(text_parts),
+            content=_extract_text(response),
             usage={
                 "input_tokens": response.usage.input_tokens,
                 "output_tokens": response.usage.output_tokens,
