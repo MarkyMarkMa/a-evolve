@@ -5,6 +5,7 @@ import pytest
 
 from agent_evolve.llm.anthropic import AnthropicProvider, AnthropicResponseParseError
 from agent_evolve.llm.base import LLMMessage
+from agent_evolve.llm.timeout import TransportTimeout
 
 
 def _provider_for_response(response, audit_hook=None):
@@ -14,6 +15,9 @@ def _provider_for_response(response, audit_hook=None):
     provider.client.messages.create.return_value = response
     provider.response_audit_hook = audit_hook
     provider.last_response_audit = None
+    provider.timeout_seconds = 0
+    provider.transport_audit_hook = None
+    provider.last_transport_audit = None
     return provider
 
 
@@ -23,6 +27,9 @@ def _provider_for_messages(messages):
     provider.client = SimpleNamespace(messages=messages)
     provider.response_audit_hook = None
     provider.last_response_audit = None
+    provider.timeout_seconds = 0
+    provider.transport_audit_hook = None
+    provider.last_transport_audit = None
     return provider
 
 
@@ -41,6 +48,25 @@ def _text(text):
 
 def _thinking(thinking):
     return SimpleNamespace(type="thinking", thinking=thinking)
+
+
+def test_client_disables_sdk_retries_and_configures_native_timeout(monkeypatch):
+    import anthropic
+
+    client_factory = MagicMock(return_value=SimpleNamespace(messages=MagicMock()))
+    monkeypatch.setattr(anthropic, "Anthropic", client_factory)
+
+    AnthropicProvider(
+        model="configured-model",
+        api_key="test-key",
+        timeout_seconds=90,
+    )
+
+    client_factory.assert_called_once_with(
+        max_retries=0,
+        timeout=90,
+        api_key="test-key",
+    )
 
 
 def test_complete_extracts_text_block_only():
@@ -101,6 +127,64 @@ def test_response_metadata_is_audited_before_parse_failure():
         }
     ]
     assert provider.last_response_audit == audited[0]
+    assert provider.last_transport_audit["response_received"] is True
+    assert provider.last_transport_audit["usage"] == {
+        "input_tokens": 11,
+        "output_tokens": 7,
+    }
+
+
+def test_solver_request_uses_90_second_native_timeout_and_audits_usage():
+    provider = _provider_for_response(_response(_text("answer")))
+    transport_records = []
+    provider.transport_audit_hook = transport_records.append
+
+    provider.complete(
+        [LLMMessage(role="user", content="question")],
+        timeout_seconds=90,
+        request_phase="solver",
+    )
+
+    assert provider.client.messages.create.call_args.kwargs["timeout"] == 90
+    assert transport_records[0]["phase"] == "solver"
+    assert transport_records[0]["limit_seconds"] == 90
+    assert transport_records[0]["network_retry"] is False
+    assert transport_records[0]["usage"] == {"input_tokens": 11, "output_tokens": 7}
+
+
+def test_proposal_request_uses_180_second_native_timeout():
+    provider = _provider_for_response(_response(_text("candidate")))
+
+    provider.complete(
+        [LLMMessage(role="user", content="propose")],
+        timeout_seconds=180,
+        request_phase="proposal",
+    )
+
+    assert provider.client.messages.create.call_args.kwargs["timeout"] == 180
+    assert provider.last_transport_audit["phase"] == "proposal"
+    assert provider.last_transport_audit["limit_seconds"] == 180
+
+
+def test_native_timeout_is_classified_without_retry_or_usage():
+    class APITimeoutError(Exception):
+        pass
+
+    provider = _provider_for_response(_response(_text("unused")))
+    provider.client.messages.create.side_effect = APITimeoutError("read deadline")
+
+    with pytest.raises(TransportTimeout) as caught:
+        provider.complete(
+            [LLMMessage(role="user", content="question")],
+            timeout_seconds=90,
+            request_phase="solver",
+        )
+
+    assert provider.client.messages.create.call_count == 1
+    assert caught.value.record.timed_out is True
+    assert caught.value.record.response_received is False
+    assert caught.value.record.network_retry is False
+    assert caught.value.record.usage == {}
 
 
 def test_real_text_property_error_is_not_swallowed():

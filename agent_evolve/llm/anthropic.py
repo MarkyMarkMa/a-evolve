@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import inspect
+import time
 from collections.abc import Callable
+from dataclasses import asdict
 from typing import Any
 
 from .base import LLMMessage, LLMProvider, LLMResponse
+from ._client_config import transport_timeout_seconds
+from .timeout import TimeoutRecord, TransportTimeout
 
 
 class AnthropicResponseParseError(ValueError):
@@ -14,6 +18,7 @@ class AnthropicResponseParseError(ValueError):
 
 
 ResponseAuditHook = Callable[[dict[str, Any]], None]
+TransportAuditHook = Callable[[dict[str, Any]], None]
 
 
 def _accepts_keyword_argument(callable_obj: Any, argument: str) -> bool:
@@ -93,7 +98,9 @@ class AnthropicProvider(LLMProvider):
         self,
         model: str = "claude-sonnet-4-20250514",
         api_key: str | None = None,
+        timeout_seconds: float | None = None,
         response_audit_hook: ResponseAuditHook | None = None,
+        transport_audit_hook: TransportAuditHook | None = None,
     ):
         try:
             import anthropic
@@ -101,15 +108,75 @@ class AnthropicProvider(LLMProvider):
             raise ImportError("pip install anthropic  (or: pip install agent-evolve[anthropic])")
 
         self.model = model
-        self.client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+        self.timeout_seconds = transport_timeout_seconds(timeout_seconds)
+        client_kwargs = {"max_retries": 0}
+        if self.timeout_seconds:
+            client_kwargs["timeout"] = self.timeout_seconds
+        if api_key:
+            client_kwargs["api_key"] = api_key
+        self.client = anthropic.Anthropic(**client_kwargs)
         self.response_audit_hook = response_audit_hook
         self.last_response_audit: dict[str, Any] | None = None
+        self.transport_audit_hook = transport_audit_hook
+        self.last_transport_audit: dict[str, Any] | None = None
 
     def _audit_response(self, response: Any) -> None:
         metadata = _response_audit_metadata(response)
         self.last_response_audit = metadata
-        if self.response_audit_hook is not None:
-            self.response_audit_hook(metadata)
+        response_audit_hook = getattr(self, "response_audit_hook", None)
+        if response_audit_hook is not None:
+            response_audit_hook(metadata)
+
+    def _audit_transport(self, record: TimeoutRecord) -> None:
+        metadata = asdict(record)
+        self.last_transport_audit = metadata
+        transport_audit_hook = getattr(self, "transport_audit_hook", None)
+        if transport_audit_hook is not None:
+            transport_audit_hook(metadata)
+
+    def _request(self, params: dict[str, Any], kwargs: dict[str, Any]) -> Any:
+        timeout = transport_timeout_seconds(
+            kwargs.pop("timeout_seconds", getattr(self, "timeout_seconds", 0.0))
+        )
+        phase = str(kwargs.pop("request_phase", "completion"))
+        if timeout:
+            params["timeout"] = timeout
+
+        started = time.monotonic()
+        try:
+            response = self.client.messages.create(**params)
+        except Exception as exc:
+            timeout_names = {
+                "APITimeoutError",
+                "ConnectTimeout",
+                "ReadTimeout",
+                "TimeoutException",
+            }
+            if not isinstance(exc, TimeoutError) and type(exc).__name__ not in timeout_names:
+                raise
+            record = TimeoutRecord(
+                phase=phase,
+                limit_seconds=timeout,
+                elapsed_seconds=time.monotonic() - started,
+                timed_out=True,
+                response_received=False,
+                network_retry=False,
+                usage={},
+            )
+            self._audit_transport(record)
+            raise TransportTimeout(record) from exc
+
+        record = TimeoutRecord(
+            phase=phase,
+            limit_seconds=timeout,
+            elapsed_seconds=time.monotonic() - started,
+            timed_out=False,
+            response_received=True,
+            network_retry=False,
+            usage=_usage_metadata(getattr(response, "usage", None)),
+        )
+        self._audit_transport(record)
+        return response
 
     def complete(
         self,
@@ -136,7 +203,7 @@ class AnthropicProvider(LLMProvider):
         if system:
             params["system"] = system
 
-        response = self.client.messages.create(**params)
+        response = self._request(params, kwargs)
         self._audit_response(response)
         return LLMResponse(
             content=_extract_text(response),
@@ -171,7 +238,7 @@ class AnthropicProvider(LLMProvider):
         if system:
             params["system"] = system
 
-        response = self.client.messages.create(**params)
+        response = self._request(params, kwargs)
         self._audit_response(response)
         return LLMResponse(
             content=_extract_text(response),

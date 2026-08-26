@@ -6,6 +6,7 @@ import logging
 from typing import Any
 
 from .base import LLMMessage, LLMProvider, LLMResponse
+from ._client_config import transport_timeout_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,7 @@ class BedrockProvider(LLMProvider):
         self,
         model_id: str = "us.anthropic.claude-sonnet-4-20250514-v1:0",
         region: str = "us-west-2",
+        timeout_seconds: float | None = None,
     ):
         try:
             import boto3
@@ -29,7 +31,15 @@ class BedrockProvider(LLMProvider):
 
         self.model_id = model_id
         self.region = region
-        self.client = boto3.client("bedrock-runtime", region_name=region)
+        from botocore.config import Config
+
+        timeout = transport_timeout_seconds(timeout_seconds)
+        config_kwargs = {"retries": {"max_attempts": 0}}
+        if timeout:
+            config_kwargs.update(read_timeout=timeout, connect_timeout=min(timeout, 30.0))
+        self.client = boto3.client(
+            "bedrock-runtime", region_name=region, config=Config(**config_kwargs)
+        )
 
     def complete(
         self,
